@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>分段推理交付与故障恢复台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>多段确定性推理 · 一次一交付恢复台</h1>
+        <p>大模型推理被抽象为本地 worker 进程上的确定性 CPU 算子；超时后查账、fence 旧 epoch、换 worker，并保证请求内序号不重复。</p>
+      </div>
+      <div class="health-pills">
+        <span id="coordinator-pill" class="pill pill-unknown">coordinator …</span>
+        <span id="worker-pill" class="pill pill-unknown">workers …</span>
+        <button id="refresh-btn" class="btn secondary" type="button">刷新</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <aside class="sidebar">
+        <section class="card">
+          <h2>一键复现两条恢复路径</h2>
+          <div class="scenario-grid">
+            <button id="run-reexecute" class="btn warning" type="button">A · 重算慢阶段</button>
+            <button id="run-adopt" class="btn success" type="button">B · 接管中间值</button>
+          </div>
+          <button id="run-both" class="btn primary block" type="button">并发运行 A + B，并执行顺序消费</button>
+          <p class="hint">A 在中间值落账前阻塞；B 已把中间值交给 coordinator/下一段，但响应超时，并在恢复后模拟旧 worker 重复交付。</p>
+        </section>
+
+        <section class="card">
+          <h2>故障注入 / 新建请求</h2>
+          <form id="request-form">
+            <label>请求内容
+              <textarea name="prompt" rows="3" placeholder="输入要送入确定性算子链的文本"></textarea>
+            </label>
+
+            <div class="form-row">
+              <label>故障段
+                <select name="fault_stage">
+                  <option value="0">0 · Tokenize</option>
+                  <option value="1">1 · Embed</option>
+                  <option value="2" selected>2 · Reason</option>
+                  <option value="3">3 · Decode</option>
+                </select>
+              </label>
+              <label>故障类型
+                <select name="fault_type">
+                  <option value="none">无故障</option>
+                  <option value="slow_before_delivery" selected>交付前慢/超时</option>
+                  <option value="slow_after_delivery">交付后响应超时</option>
+                  <option value="error_before_delivery">交付前异常</option>
+                  <option value="panic_after_delivery">交付后 worker 退出</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="form-row">
+              <label>故障延迟 ms
+                <input name="fault_delay_ms" type="number" min="0" step="100" value="2200" />
+              </label>
+              <label>单段超时 ms
+                <input name="stage_timeout_ms" type="number" min="100" step="100" value="1200" />
+              </label>
+            </div>
+
+            <div class="form-row">
+              <label>指定 worker（可选）
+                <select name="target_worker_id" id="target-worker">
+                  <option value="">自动/RR</option>
+                </select>
+              </label>
+              <label>CPU work units
+                <input name="work_units" type="number" min="0" max="20" value="2" />
+              </label>
+            </div>
+
+            <button class="btn primary block" type="submit">提交请求并注入故障</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <h2>模拟消费者</h2>
+          <p class="hint" id="consumer-target">尚未选择请求。点击右侧请求行查看详情。</p>
+          <div class="button-grid">
+            <button id="poll-one" class="btn secondary" type="button">拉取下一条</button>
+            <button id="ack-next" class="btn secondary" type="button">ACK 下一条</button>
+            <button id="consume-available" class="btn primary" type="button">拉取并按序 ACK</button>
+            <button id="ack-gap-test" class="btn danger-ghost" type="button">测试跳号 ACK seq=99</button>
+          </div>
+          <div id="consumer-result" class="consumer-result" aria-live="polite"></div>
+        </section>
+
+        <section class="card">
+          <h2>本地 Worker 进程</h2>
+          <div id="workers" class="workers"></div>
+        </section>
+      </aside>
+
+      <section class="content">
+        <section class="card audit-card">
+          <div>
+            <h2>请求级顺序审计</h2>
+            <p class="hint">每个请求独立维护从 1 开始的单调序号、幂等键、返回次数和 ACK 游标。</p>
+          </div>
+          <div class="audit-actions">
+            <span id="global-audit-pill" class="pill pill-unknown">审计加载中</span>
+            <button id="audit-all" class="btn secondary" type="button">重新审计</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>请求列表（按请求号提交顺序）</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>请求</th><th>场景</th><th>状态</th><th>输出 seq</th>
+                  <th>返回/ACK</th><th>恢复选择</th><th>校验</th>
+                </tr>
+              </thead>
+              <tbody id="request-rows"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="request-detail" class="card detail-card">
+          <div class="empty-state">选择一个请求以检查每段 attempt、worker 切换、中间值和输出序号。</div>
+        </section>
+
+        <section class="card">
+          <div class="log-header">
+            <h2>事件日志</h2>
+            <label class="auto-refresh"><input id="auto-refresh" type="checkbox" checked /> 1s 自动刷新</label>
+          </div>
+          <div id="event-log" class="event-log"></div>
+        </section>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
